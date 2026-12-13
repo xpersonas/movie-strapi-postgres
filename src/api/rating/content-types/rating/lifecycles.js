@@ -1,3 +1,6 @@
+const { errors } = require('@strapi/utils');
+const { relationIntent, targetsSetIn } = require('../../utils/relations');
+
 const aggregatingMovies = new Set();
 const aggregatingSeasons = new Set();
 const aggregatingBooks = new Set();
@@ -8,7 +11,13 @@ const RANDOM_PICK_BACKDATE_YEARS = 5;
 
 module.exports = {
   async beforeCreate(event) {
-    validateRatingReference(event.params.data);
+    const data = event.params.data || {};
+    validateRatingReference(data);
+
+    if (relationIntent(data.users_permissions_user) !== 'set') {
+      throw new errors.ValidationError('Rating must belong to a user');
+    }
+
     backdateRandomPick(event.params.data);
   },
 
@@ -26,7 +35,8 @@ module.exports = {
       populate: {
         movie: { select: ['id'] },
         season: { select: ['id'] },
-        book: { select: ['id'] }
+        book: { select: ['id'] },
+        users_permissions_user: { select: ['id'] }
       }
     });
 
@@ -41,15 +51,20 @@ module.exports = {
       bookId: existingRating.book?.id ?? null
     };
 
-    const hasMovieInPayload = Object.prototype.hasOwnProperty.call(data, 'movie');
-    const hasSeasonInPayload = Object.prototype.hasOwnProperty.call(data, 'season');
-    const hasBookInPayload = Object.prototype.hasOwnProperty.call(data, 'book');
+    // Work out what the relations will look like after this update: fields the
+    // payload doesn't touch keep their current value.
+    const resolve = (field) =>
+      relationIntent(data[field]) === 'unchanged' ? existingRating[field] : data[field];
 
-    const movieRef = hasMovieInPayload ? data.movie : existingRating.movie;
-    const seasonRef = hasSeasonInPayload ? data.season : existingRating.season;
-    const bookRef = hasBookInPayload ? data.book : existingRating.book;
+    validateRatingReference({
+      movie: resolve('movie'),
+      season: resolve('season'),
+      book: resolve('book')
+    });
 
-    validateRatingReference({ movie: movieRef, season: seasonRef, book: bookRef });
+    if (relationIntent(resolve('users_permissions_user')) !== 'set') {
+      throw new errors.ValidationError('Rating must belong to a user');
+    }
   },
 
   async afterCreate(event) {
@@ -94,16 +109,15 @@ module.exports = {
 };
 
 /**
- * Validate that a rating references exactly one rateable entity
+ * Validate that a rating references exactly one rateable entity.
+ *
+ * Must stay synchronous: an async version called without `await` turns the
+ * throw into an unhandled promise rejection, which skips the check and
+ * crashes the Node process.
  */
-async function validateRatingReference(data) {
-  const hasMovie = !!data.movie;
-  const hasSeason = !!data.season;
-  const hasBook = !!data.book;
-  const relationsCount = [hasMovie, hasSeason, hasBook].filter(Boolean).length;
-
-  if (relationsCount !== 1) {
-    throw new Error('Rating must reference exactly one of movie, season, or book');
+function validateRatingReference(data) {
+  if (targetsSetIn(data).length !== 1) {
+    throw new errors.ValidationError('Rating must reference exactly one of movie, season, or book');
   }
 }
 
@@ -185,8 +199,11 @@ async function computeAggregate(relationColumn, relationId, excludeRatingId) {
     queryWhere.id = { $ne: excludeRatingId };
   }
 
+  // Select the id as well as the score: filtering through a relation makes
+  // Strapi issue SELECT DISTINCT, so selecting only `score` would collapse
+  // different ratings that happen to share a score into one row.
   const ratings = await strapi.db.query('api::rating.rating').findMany({
-    select: ['score'],
+    select: ['id', 'score'],
     where: queryWhere
   });
 
@@ -223,8 +240,12 @@ async function updateMovieRatings(movieId, excludeRatingId = null) {
       return;
     }
 
-    await strapi.documents('api::movie.movie').update({
-      documentId: movie.documentId,
+    // Write the aggregate straight onto every row of the document. Going
+    // through strapi.documents().update() re-publishes the entry (deleting and
+    // re-creating its published row), which is slower and has been dropping
+    // ratings' links to the item.
+    await strapi.db.query('api::movie.movie').updateMany({
+      where: { documentId: movie.documentId },
       data: {
         average_rating,
         total_ratings: count,
@@ -264,8 +285,12 @@ async function updateSeasonRatings(seasonId, excludeRatingId = null) {
       return;
     }
 
-    await strapi.documents('api::season.season').update({
-      documentId: season.documentId,
+    // Write the aggregate straight onto every row of the document. Going
+    // through strapi.documents().update() re-publishes the entry (deleting and
+    // re-creating its published row), which is slower and has been dropping
+    // ratings' links to the item.
+    await strapi.db.query('api::season.season').updateMany({
+      where: { documentId: season.documentId },
       data: {
         average_rating,
         total_ratings: count
@@ -304,8 +329,12 @@ async function updateBookRatings(bookId, excludeRatingId = null) {
       return;
     }
 
-    await strapi.documents('api::book.book').update({
-      documentId: book.documentId,
+    // Write the aggregate straight onto every row of the document. Going
+    // through strapi.documents().update() re-publishes the entry (deleting and
+    // re-creating its published row), which is slower and has been dropping
+    // ratings' links to the item.
+    await strapi.db.query('api::book.book').updateMany({
+      where: { documentId: book.documentId },
       data: {
         average_rating,
         total_ratings: count,
