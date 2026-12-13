@@ -69,6 +69,7 @@ module.exports = {
 
   async afterCreate(event) {
     await processRatingEvent(event);
+    await backdateMovieAddedByRandomPick(event);
   },
 
   async afterUpdate(event) {
@@ -147,6 +148,51 @@ function backdateRandomPick(data) {
 }
 
 /**
+ * A random-pick rating is backdated so it doesn't show as a recent rating.
+ * If that rating is also what first added the movie to the site, backdate
+ * the movie too: otherwise it would top the homepage's "Newest" movies.
+ * Only touches a movie created in the last 15 minutes whose only rating is
+ * this one, i.e. one this rating flow just created.
+ */
+async function backdateMovieAddedByRandomPick(event) {
+  try {
+    const result = event.result;
+    if (!result?.random_pick || !result.id) {
+      return;
+    }
+
+    const rating = await strapi.db.query('api::rating.rating').findOne({
+      where: { id: result.id },
+      select: ['id', 'createdAt'],
+      populate: { movie: { select: ['id', 'documentId', 'createdAt'] } }
+    });
+    const movie = rating?.movie;
+    if (!movie?.documentId || !rating.createdAt) {
+      return;
+    }
+
+    const movieAgeMs = Date.now() - new Date(movie.createdAt).getTime();
+    if (movieAgeMs > 15 * 60 * 1000) {
+      return;
+    }
+
+    const ratingsOnMovie = await strapi.db.query('api::rating.rating').count({
+      where: { movie: { documentId: movie.documentId } }
+    });
+    if (ratingsOnMovie !== 1) {
+      return;
+    }
+
+    await strapi.db.query('api::movie.movie').updateMany({
+      where: { documentId: movie.documentId },
+      data: { createdAt: rating.createdAt, updatedAt: rating.createdAt }
+    });
+  } catch (error) {
+    strapi.log.error('Failed to backdate movie added by a random pick', error);
+  }
+}
+
+/**
  * Process a rating event and update the associated movie/season/book aggregates
  */
 async function processRatingEvent(event) {
@@ -198,7 +244,11 @@ async function processRatingEvent(event) {
 }
 
 /**
- * Compute the {count, average} of scores for a relation column, optionally excluding one rating.
+ * Compute the {count, average, last review date} of a relation column's
+ * ratings, optionally excluding one rating.
+ *
+ * last_review_date is the newest rating's createdAt, so random-pick ratings
+ * (which are backdated) don't make an item look recently reviewed.
  */
 async function computeAggregate(relationColumn, relationId, excludeRatingId) {
   const queryWhere = {
@@ -214,15 +264,20 @@ async function computeAggregate(relationColumn, relationId, excludeRatingId) {
   // Strapi issue SELECT DISTINCT, so selecting only `score` would collapse
   // different ratings that happen to share a score into one row.
   const ratings = await strapi.db.query('api::rating.rating').findMany({
-    select: ['id', 'score'],
+    select: ['id', 'score', 'createdAt'],
     where: queryWhere
   });
 
   const count = ratings.length;
   const totalScore = ratings.reduce((sum, r) => sum + r.score, 0);
   const average_rating = count > 0 ? parseFloat((totalScore / count).toFixed(1)) : 0;
+  const newest = ratings.reduce((max, r) => {
+    const time = r.createdAt ? new Date(r.createdAt).getTime() : 0;
+    return time > max ? time : max;
+  }, 0);
+  const last_review_date = newest > 0 ? new Date(newest).toISOString() : null;
 
-  return { average_rating, count };
+  return { average_rating, count, last_review_date };
 }
 
 /**
@@ -239,7 +294,7 @@ async function updateMovieRatings(movieId, excludeRatingId = null) {
   aggregatingMovies.add(movieId);
 
   try {
-    const { average_rating, count } = await computeAggregate('movie', movieId, excludeRatingId);
+    const { average_rating, count, last_review_date } = await computeAggregate('movie', movieId, excludeRatingId);
 
     const movie = await strapi.db.query('api::movie.movie').findOne({
       where: { id: movieId },
@@ -260,7 +315,7 @@ async function updateMovieRatings(movieId, excludeRatingId = null) {
       data: {
         average_rating,
         total_ratings: count,
-        last_review_date: new Date().toISOString()
+        last_review_date
       }
     });
   } catch (error) {
@@ -284,7 +339,7 @@ async function updateSeasonRatings(seasonId, excludeRatingId = null) {
   aggregatingSeasons.add(seasonId);
 
   try {
-    const { average_rating, count } = await computeAggregate('season', seasonId, excludeRatingId);
+    const { average_rating, count, last_review_date } = await computeAggregate('season', seasonId, excludeRatingId);
 
     const season = await strapi.db.query('api::season.season').findOne({
       where: { id: seasonId },
@@ -304,7 +359,8 @@ async function updateSeasonRatings(seasonId, excludeRatingId = null) {
       where: { documentId: season.documentId },
       data: {
         average_rating,
-        total_ratings: count
+        total_ratings: count,
+        last_review_date
       }
     });
   } catch (error) {
@@ -328,7 +384,7 @@ async function updateBookRatings(bookId, excludeRatingId = null) {
   aggregatingBooks.add(bookId);
 
   try {
-    const { average_rating, count } = await computeAggregate('book', bookId, excludeRatingId);
+    const { average_rating, count, last_review_date } = await computeAggregate('book', bookId, excludeRatingId);
 
     const book = await strapi.db.query('api::book.book').findOne({
       where: { id: bookId },
@@ -349,7 +405,7 @@ async function updateBookRatings(bookId, excludeRatingId = null) {
       data: {
         average_rating,
         total_ratings: count,
-        last_review_date: new Date().toISOString()
+        last_review_date
       }
     });
   } catch (error) {
