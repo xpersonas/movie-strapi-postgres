@@ -72,7 +72,18 @@ module.exports = {
   },
 
   async afterUpdate(event) {
-    await processRatingEvent(event);
+    // Aggregates only depend on the score and what is being rated; skip the
+    // recompute for edits like toggling guilty_pleasure. (publishedAt is not
+    // a signal: Strapi stamps it on every update since ratings have
+    // draft & publish off.)
+    const data = event.params?.data || {};
+    const affectsAggregates = ['score', 'movie', 'season', 'book'].some((field) =>
+      Object.prototype.hasOwnProperty.call(data, field)
+    );
+
+    if (affectsAggregates) {
+      await processRatingEvent(event);
+    }
   },
 
   async beforeDelete(event) {

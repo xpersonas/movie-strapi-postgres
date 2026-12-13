@@ -15,6 +15,7 @@
 
 const { createCoreController } = require('@strapi/strapi').factories;
 const { RATING_TARGETS, extractRelationRef, targetsSetIn } = require('../utils/relations');
+const { createKeyedLock } = require('../../../utils/keyed-lock');
 
 const RATING_UID = 'api::rating.rating';
 const TARGET_FIELDS = Object.keys(RATING_TARGETS);
@@ -22,21 +23,7 @@ const OWNERSHIP_FIELDS = ['users_permissions_user', ...TARGET_FIELDS];
 
 // Serialises create requests for the same user + item so a double click or
 // two open tabs cannot both pass the "already rated?" check and both insert.
-const pendingCreates = new Map();
-
-async function withLock(key, fn) {
-  const previous = pendingCreates.get(key) || Promise.resolve();
-  const current = previous.catch(() => {}).then(fn);
-  pendingCreates.set(key, current);
-
-  try {
-    return await current;
-  } finally {
-    if (pendingCreates.get(key) === current) {
-      pendingCreates.delete(key);
-    }
-  }
-}
+const withLock = createKeyedLock();
 
 module.exports = createCoreController(RATING_UID, ({ strapi }) => ({
   async create(ctx) {
